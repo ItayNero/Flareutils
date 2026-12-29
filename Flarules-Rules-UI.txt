@@ -1,0 +1,795 @@
+SPEC prompt: Rules UI (ניהול חוקים) feature — Flarules
+
+Copy everything inside the fenced block into another chat. It is a self-contained specification of the Rules UI feature (based on version 2.0.14 of the service). Hostnames are redacted.
+
+You are working in the Flarules repository.
+
+This is the complete SPECIFICATION of the "Rules UI" feature (Hebrew: ניהול חוקים; UI page
+"Rules"; workspace brand "Flarules"), based on version 2.0.14 of the service. Treat this
+document as ground truth for behavior, file layout, API contracts, configuration, and
+acceptance criteria. (Internal hostnames below are redacted placeholders.)
+
+Operational identifiers are also redacted with placeholders: pipeline contracts ContractA /
+ContractB / ContractC / ContractD; algorithm values AlgorithmA / AlgorithmB / AlgorithmC;
+tenant names Tenant1..Tenant15; rule indexes <contract-a>-rules-integ,
+<contract-a>-rules-prod, <contract-b>-rules-integ, <contract-b>-integ-pipeline-index;
+service user <service-user>; internal service paths <model-catalog-path>,
+<sensor-list-path>, <upsert-path>; grid types GridType1..GridType8.
+
+====================================================================
+1. PURPOSE AND SCOPE
+====================================================================
+
+Add a full rule-management workspace to the existing .NET rules service (apps/rules-api):
+
+- A browser UI at /ui/rules (sidebar entry "Rules", pill "02") to browse, search, create, edit,
+  duplicate, view, delete, bulk-edit, bulk add/remove sensors, export, and import v2 pipeline
+  rules for a selected pipeline.
+- Read-only reference-data APIs under /rules-ui:
+  * closed value lists + map URL + model-catalog settings,
+  * cached sensor catalog (from the sensor API),
+  * cached model-name catalog (from the model service),
+  * server-proxied map HTML document (base URL injected, Font Awesome font inlined),
+  * a manual catalog refresh endpoint.
+- Enhancements to the pipeline rules API:
+  * list endpoint returns exact X-Total-Count when available,
+  * smart search across every rule field (including run parameters) with a 100,000-rule scan
+    limit that returns 422,
+  * bulk DELETE,
+  * required createdBy/updatedBy on create, non-blank updatedBy on update,
+  * audit records capture ChangedBy = rule.UpdatedBy,
+  * sensor add/remove also updates updatedBy,
+  * Elasticsearch client gains exact total counting (IElasticsearchTotalClient).
+- Pipeline catalog / deployment changes:
+  * ContractB pipeline enabled with its own rules index `<contract-b>-rules-integ` and an
+    internal algo-service HTTP transport,
+  * intg ContractA RulesIndex changed to `<contract-a>-rules-prod`,
+  * regenerated charts/shared-config/values/intg.yaml.
+
+Non-goals: the UI is not authenticated itself (same-origin trusted workspace); it never
+bypasses PipelineRuleValidator (the same validation the gateway uses); reference data is
+read-only; rule mutations use the existing /pipelines/{pipelineId}/rules API.
+
+====================================================================
+2. REPOSITORY INVENTORY (files added or modified by the feature)
+====================================================================
+
+Added:
+  apps/rules-api/Catalogs/CatalogUnavailableException.cs
+  apps/rules-api/Catalogs/ModelNameCatalog.cs
+  apps/rules-api/Catalogs/RuleCatalogRegistration.cs
+  apps/rules-api/Catalogs/RuleMapDocument.cs
+  apps/rules-api/Catalogs/RuleSensorCatalog.cs
+  apps/rules-api/Configuration/RulesUiOptions.cs
+  apps/rules-api/Controllers/RulesUiController.cs
+  apps/rules-api/wwwroot/ui/pages/rules.js
+  apps/rules-api/wwwroot/ui/pages/rules-form.js
+  tests/rules-api-tests/RuleCatalogsTests.cs
+  tests/rules-api-tests/RuleMapDocumentTests.cs
+  tests/rules-api-tests/RulesUiApiTests.cs
+
+Modified:
+  apps/rules-api/Program.cs
+  apps/rules-api/Controllers/PipelineRulesController.cs
+  apps/rules-api/Services/PipelineRuleSearch.cs
+  apps/rules-api/Services/PipelineRuleService.cs
+  apps/rules-api/Services/RuleIndex.cs
+  apps/rules-api/appsettings.json
+  apps/rules-api/wwwroot/ui/api.js
+  apps/rules-api/wwwroot/ui/index.html
+  apps/rules-api/wwwroot/ui/main.js
+  apps/rules-api/wwwroot/ui/workspace.css
+  charts/shared-config/values/intg.yaml
+  ci-tools/helm/pipeline-catalog/intg.json
+  libs/common-dtos/Rules/Models/PipelineRuleFields.cs
+  libs/common-dtos/Rules/Requests/CreatePipelineRuleRequest.cs
+  libs/common-dtos/Rules/Requests/RuleSensorUpdateRequest.cs
+  libs/common-dtos/Rules/Requests/UpdatePipelineRuleRequest.cs
+  libs/elasticsearch-client/ElasticsearchDocumentClient.cs
+  libs/elasticsearch-client/ElasticsearchQueries.cs
+  libs/pipeline-catalog/README.md
+  libs/pipeline-catalog/configuration/pipelinecatalog.json
+  tests/rules-api-tests/AutoRunApiTests.cs
+  tests/rules-api-tests/Fakes/RulesApiFactory.cs
+  tests/rules-api-tests/LocationWktNestingTests.cs
+  tests/rules-api-tests/PipelineRuleAuditTests.cs
+  tests/rules-api-tests/PipelineRuleSearchApiTests.cs
+  tests/rules-api-tests/PipelineRuleWriteApiTests.cs
+  tests/rules-api-tests/PipelinesApiTests.cs
+  tests/unified-gateway-tests/UnifiedGatewayHostTests.cs
+
+====================================================================
+3. DOMAIN MODEL (libs/common-dtos/Rules)
+====================================================================
+
+PipelineRuleDocument (JSON field names; schemaVersion = 2):
+  _id            string (ES document id, hydrated into the source as _id)
+  schemaVersion  int = 2
+  ruleName       string (required, non-blank)
+  description    string? (omitted when null)
+  isActive       bool = true
+  matchAll       bool = false
+  match          RuleMatchConditions? (omitted when null)
+  runParams      List<JsonElement>? (non-empty; each entry must be a JSON object)
+  createdBy      string? (omitted when null)
+  updatedBy      string? (omitted when null)
+  creationTime   DateTimeOffset
+  updateTime     DateTimeOffset
+
+RuleMatchConditions (all conditions ANDed; absent = no constraint; empty collections rejected):
+  sensors           List<SensorConfig>?  (each sensor: name, registrationQualities[], gridTypes[];
+                                          no sensors = any sensor; no qualities/gridTypes = any)
+  resolution        { min?: double, max?: double }? (inclusive; positive finite; min <= max)
+  locationWkt       string? (WKT area; image must intersect it)
+  location          JsonElement? (GeoJSON DERIVED by the server from locationWkt; never sent by
+                                  clients; cannot be set without locationWkt)
+  maxPhotoAgeDays   int? (> 0)
+  modeSAR           List<string>? (exact, non-empty, no blanks, no duplicates)
+  sensorTypes       List<string>? (exact, non-empty, no blanks, no duplicates)
+  HasConditions = any of the above is non-null
+
+Validation rules enforced by the shared PipelineRuleValidator (already used by the gateway):
+  - match must contain at least one condition OR matchAll must be true, never both;
+  - match.sensors cannot be empty; duplicate sensor names (OrdinalIgnoreCase) rejected;
+  - registrationQualities must be valid enum values (Accurate, Sensor);
+  - runParams must contain at least one object entry;
+  - contract-specific validation of runParams entries (ContractA / ContractC / ContractB / ContractD).
+
+Requests:
+  CreatePipelineRuleRequest { ruleName, description?, isActive=true, matchAll=false, match?,
+                              runParams?, createdBy?, updatedBy? }
+    -> ToDocument() trims createdBy/updatedBy; server sets _id = Guid.NewGuid().ToString("N"),
+       creationTime = updateTime = UtcNow.
+  UpdatePipelineRuleRequest (partial PATCH; each property setter records the field name in
+    ProvidedFields; match fields appear as "match.<field>"):
+      ruleName, description, isActive?, matchAll?, match (RuleMatchConditionsPatch?; explicit
+      null clears ALL match conditions), runParams, updatedBy
+    RuleMatchConditionsPatch: sensors, resolution, locationWkt, maxPhotoAgeDays, modeSAR,
+      sensorTypes — provided field null clears that condition; fields inside match are patched
+      independently (changing sensors keeps location).
+    ApplyTo: provided fields only; isActive uses GetValueOrDefault() (hence explicit null is
+      validated upstream by NullIsActiveError); updatedBy is trimmed.
+  RuleSensorUpdateRequest { sensorName (required), registrationQualities?, gridTypes?,
+                            updatedBy? }
+
+Responses:
+  RuleOperationResult / RuleOperationResult<T> with statuses Success, ValidationFailed (400),
+    NotFound (404), Conflict (409), AllFailed / PartialSuccess (bulk -> 200/207/422).
+  BulkOperationResult { successIds: string[], failedIds: [{ id, reason }] }.
+  RuleAuditRecord (existing) now gets ChangedBy = rule.UpdatedBy for Created and Updated
+    changes; Deleted keeps ChangedBy null.
+
+PipelineRuleFields constants: ruleName, description, isActive, matchAll, match, runParams,
+createdBy, updatedBy, creationTime, updateTime, sensors, resolution, locationWkt,
+maxPhotoAgeDays, modeSAR, sensorTypes, location, match.sensors.
+
+====================================================================
+4. BACKEND SPEC
+====================================================================
+
+4.1 Startup / DI
+  Program.cs: add the using for the Rules API Catalogs namespace and
+  builder.Services.AddRuleCatalogs(builder.Configuration); (next to AddAutoRuns).
+
+  RuleCatalogRegistration.AddRuleCatalogs(services, configuration):
+   - AddOptions<RulesUiOptions>()
+       .Bind(configuration.GetSection("RulesUi"))
+       .PostConfigure(o => o.ApplyDefaults())
+       .Validate(o => o.IsValid(), "Rules UI value lists, map URL, or model catalog settings are invalid.")
+       .ValidateOnStart();
+   - AddOptions<ModelCatalogOptions>()
+       .Bind(configuration.GetSection("RulesUi:ModelCatalog"))
+       .Validate(o => o.IsValid(), "Model catalog URL, path, refresh interval, or timeout is invalid.")
+       .ValidateOnStart();
+   - services.TryAddSingleton(TimeProvider.System)
+   - Three named HttpClients ("ModelNameCatalog", "RuleSensorCatalog", "RulesUiMap"):
+       client.Timeout = Timeout.InfiniteTimeSpan;
+       .RemoveAllLoggers();
+       .RedactLoggedHeaders(_ => true);
+       primary handler = new HttpClientHandler { AllowAutoRedirect = false };
+     (Infinite client timeout; every request sets its own CancellationTokenSource timeout.)
+   - Singletons: IModelNameCatalog -> ModelNameCatalog,
+                 IRuleSensorCatalog -> RuleSensorCatalog,
+                 IRuleMapDocumentProvider -> RuleMapDocumentProvider.
+
+4.2 Configuration options (apps/rules-api/Configuration/RulesUiOptions.cs)
+  RulesUiOptions (section "RulesUi"):
+    MapUrl = "" (absolute http/https URL without userinfo; blank disables the map)
+    GridTypes = []        default: GridType1..GridType8 (8 configured values; omitted)
+    AlgorithmNames = []   default: AlgorithmC, AlgorithmA, AlgorithmB
+    ModeSar = []          default: HRA_SPOT, HR_SPOT, Spot, SPOTA, BR_SPOT
+    Tenants = []          default: Tenant1..Tenant14 (14 configured names; omitted)
+    ModelCatalog = new ModelCatalogOptions()
+    ApplyDefaults(): empty lists are replaced with the defaults; ModelCatalog null -> new.
+    IsValid(): MapUrl valid-or-blank; each list non-null, every entry non-blank, trimmed, no
+      control characters, no duplicates (Ordinal); ModelCatalog valid.
+
+  ModelCatalogOptions (section "RulesUi:ModelCatalog"):
+    BaseUrl = "http://<model-service>" (redacted placeholder; blank disables the catalog)
+    Path = "/<model-catalog-path>?getNameOnly=true"
+    RefreshIntervalMinutes = 1440 (valid 1..43200)
+    TimeoutSeconds = 30 (valid 1..86400)
+    MaxResponseBytes = 16 * 1024 * 1024 (const)
+    IsEnabled => !string.IsNullOrWhiteSpace(BaseUrl)
+    IsValid(): ranges above; Path non-blank, starts '/', not '//', no control chars, '\', or '#';
+      BaseUrl blank or absolute http/https without userinfo.
+
+  appsettings.json additions (committed feature config):
+    AutoRun:SensorCatalog:
+      BaseUrl "http://<sensor-service>"
+      Path "/<sensor-list-path>/"
+      RefreshIntervalMinutes 1440
+      TimeoutSeconds 30
+    RulesUi:
+      MapUrl "https://<map-site>/"
+      GridTypes / AlgorithmNames / ModeSar as above
+      Tenants = the 14 defaults plus one additional tenant (Tenant15)
+      ModelCatalog { BaseUrl "http://<model-service>",
+                     Path "/<model-catalog-path>?getNameOnly=true",
+                     RefreshIntervalMinutes 1440, TimeoutSeconds 30 }
+  The sensor catalog reuses the PRE-EXISTING AutoRun:SensorCatalog binding
+  (SensorCatalogOptions from AutoRun) but RuleSensorCatalog does not depend on AutoRun:Enabled.
+
+4.3 Catalog pattern (shared behavior of RuleSensorCatalog and ModelNameCatalog)
+  - Singleton; lock-protected state; lazy load; single-flight refresh Task; TimeProvider clock.
+  - Get...Async(ct):
+      ct.ThrowIfCancellationRequested();
+      unconfigured -> return null without any HTTP request;
+      cached snapshot returned while NOT expired OR failure is recent;
+      no snapshot + recent failure -> throw the cached CatalogUnavailableException;
+      otherwise ensure one refresh Task and await refresh.WaitAsync(ct) (caller cancellation
+      does not cancel the shared refresh).
+  - TTL = RefreshIntervalMinutes; failure retry interval = 60 seconds.
+  - Invalidate(): sets _loadedAt = DateTimeOffset.MinValue, clears failure/failedAt so the next
+    call fetches again (cached snapshot remains until replaced).
+  - LoadAsync(): timeout CTS built from TimeProvider; GET with ResponseHeadersRead; non-2xx ->
+    HttpRequestException; Content-Length and streamed byte checks against MaxResponseBytes
+    (InvalidDataException when exceeded); JSON parse; on success swap snapshot, clear failure,
+    set loadedAt, log Information.
+  - On HttpRequestException / IOException / InvalidDataException / JsonException /
+    OperationCanceledException: set failedAt = now; retain previous snapshot (failure null if a
+    snapshot exists); if no snapshot set CatalogUnavailableException; log Warning; return
+    previous snapshot or throw the failure. Sanitized user-facing messages only.
+  - CatalogUnavailableException is a simple `sealed class : Exception` carrying a message.
+
+  RuleSensorCatalog (HttpClientName "RuleSensorCatalog"):
+    - Uses AutoRun:SensorCatalog options: BaseUrl, Path, RefreshIntervalMinutes, TimeoutSeconds,
+      MaxResponseBytes; disabled when BaseUrl is blank (returns null).
+    - GET Parse (root must be JSON array):
+        each item must be an object with string "sensorName" that is non-blank, already trimmed
+          (name == name.Trim()), and contains no control characters -> else InvalidDataException;
+        duplicate name differing only by case -> InvalidDataException; otherwise first occurrence
+          wins (case-insensitive dictionary);
+        optional "sensorType": accepted only when string, non-blank, trimmed, no control chars
+          (otherwise ignored); collected into distinct sensor types.
+        Output snapshot: RuleSensor(Name, SensorType?);
+          Sensors sorted by Name OrdinalIgnoreCase;
+          SensorNames sorted OrdinalIgnoreCase;
+          SensorTypes sorted Ordinal.
+    - Returns RuleSensorCatalogSnapshot(Sensors, SensorNames, SensorTypes).
+
+  ModelNameCatalog (HttpClientName "ModelNameCatalog"):
+    - URI = new Uri(new Uri(BaseUrl), Path) when enabled.
+    - Parse (root must be JSON array): each item is either a JSON string (the name) or an object
+      whose first present string property among "modelName", "name", "model" is the name.
+      A name that is missing, blank, untrimmed, or contains control characters throws
+      InvalidDataException (no partial catalog); names deduped Ordinal (HashSet) and sorted
+      Ordinal (string ordinal, not case-insensitive).
+    - Returns IReadOnlyList<string>.
+
+4.4 RuleMapDocumentProvider (HttpClientName "RulesUiMap")
+  Interface IRuleMapDocumentProvider: Task<string?> GetDocumentAsync(ct) (null when MapUrl is
+    blank) and void Invalidate().
+
+  Constants: MaxResponseBytes 2 MiB, MaxFontCssBytes 512 KiB, MaxFontBytes 1 MiB,
+  RequestTimeout 15 s, CacheDuration 10 min, FailureRetryInterval 30 s.
+
+  Flow:
+    - MapUrl blank -> null.
+    - Same caching/single-flight/failure semantics as catalogs, but TTL is 10 minutes and failure
+      retry 30 seconds; failure message "The map is currently unavailable."
+    - LoadAsync(mapUri): GET map HTML (size-capped stream, UTF-8); first
+      InlineFontAwesomeAsync, then InjectBase(html, mapUri.AbsoluteUri).
+    - InlineFontAwesomeAsync:
+        * find the first <link ... href="...font-awesome....css..." > (case-insensitive regex);
+          nothing found -> return HTML unchanged;
+        * resolve/decode href against mapUri; require same origin (http/https and equal
+          scheme/host/port); download CSS (max 512 KiB);
+        * find the first @font-face { ... } block whose text contains "FontAwesome"
+          (case-insensitive); none -> return HTML unchanged;
+        * scan url(...) in the block, resolving against the CSS URI; keep only same-origin;
+          prefer a .woff font, otherwise the first .ttf;
+        * download the font (max 1 MiB); rebuild the block as:
+            @font-face{font-family:'FontAwesome';src:url("data:font/woff|font/ttf;base64,<b64>")
+            format('woff'|'ttf');font-weight:normal;font-style:normal}
+          (media type font/woff for .woff else font/ttf; format woff or ttf);
+        * if the rewritten CSS contains "</style" -> abort and return original HTML;
+        * replace the <link> element with <style>{rewrittenCss}</style>.
+        * Any failure in this step (HTTP/IO/InvalidData/OperationCanceled/UriFormat) is logged
+          at Debug ("Map fonts could not be inlined; leaving the map stylesheet unchanged.") and
+          the original HTML is returned unchanged.
+    - InjectBase(html, mapUrl): insert `<base href="{HtmlEncode(mapUrl)}">` immediately after
+      the opening <head...> tag, or prepend it when there is no <head>.
+    - Why: the map page is loaded into an about:srcdoc iframe on the Rules UI origin, so the map
+      host's font files would otherwise hit CORS; inlining keeps icons and the console clean.
+
+4.5 RulesUiController (route "rules-ui", Produces application/json)
+  Constructor: IOptions<RulesUiOptions>, IOptions<ModelCatalogOptions>, IRuleSensorCatalog,
+  IModelNameCatalog, IRuleMapDocumentProvider.
+
+  GET /rules-ui/options -> 200
+    { mapUrl, gridTypes, algorithmNames,
+      registrationQualities: Enum.GetNames<RegistrationQuality>()  // ["Accurate","Sensor"]
+      tenants, modeSar,
+      modelCatalog: { enabled: ModelCatalogOptions.IsEnabled, refreshIntervalMinutes } }
+
+  GET /rules-ui/sensor-catalog -> 200
+    { enabled, sensors: [{ name, sensorType }], sensorNames: [], sensorTypes: [] }
+    (null snapshot -> enabled false and empty lists)
+    on CatalogUnavailableException -> 503 { error, code: "sensor_catalog_unavailable" }
+
+  GET /rules-ui/model-names -> 200 { enabled, modelNames: [] }
+    on CatalogUnavailableException -> 503 { error, code: "model_catalog_unavailable" }
+
+  POST /rules-ui/catalogs/refresh -> 200 { refreshed: true }
+    invalidates sensorCatalog, modelCatalog, mapDocument.
+
+  GET /rules-ui/map-document?refresh=false
+    if refresh -> mapDocument.Invalidate();
+    null snapshot -> 404 (empty)
+    success -> 200 Content-Type "text/html; charset=utf-8" with the processed HTML
+    CatalogUnavailableException -> 503 { error, code: "map_unavailable" }
+
+4.6 PipelineRulesController changes (route "pipelines/{pipelineId}/rules")
+  GET list (existing params: getNameOnly=false, isActive?, from=0, size?, search?):
+    - search trimmed; > 200 chars -> 400 { error = "search cannot exceed 200 characters." };
+    - ValidatePage(from, size) failure -> 400 { error };
+    - getNameOnly=true returns string[] names (unchanged shape);
+    - otherwise calls GetRulesPageAsync; when Total is non-null sets response header
+      X-Total-Count (invariant culture) and returns Ok(page.Rules);
+    - RuleSearchLimitException -> 422 { error = exception.Message }.
+  Added: DELETE /pipelines/{pipelineId}/rules?ids=...
+    -> DeleteBulk -> 200 / 207 / 422 (BulkOperationResult), 400.
+  Other endpoints unchanged: GET {id}, GET name/{ruleName}, POST (201 CreatedAtAction,
+  400/404/409), PATCH {id}, PATCH bulk?ids=, PATCH sensors/add?ids=, PATCH sensors/remove?ids=,
+  PATCH {id}/activity, DELETE {id}.
+
+4.7 PipelineRuleSearch (internal, apps/rules-api/Services/PipelineRuleSearch.cs)
+  ctor (IElasticsearchDocumentClient documents, ILogger logger); requires the client to
+    implement IElasticsearchPointInTimeClient (else throws the existing invalid-operation).
+  Constants: PageSize 500, MaximumScanned 100_000, KeepAlive "1m".
+
+  SearchAsync(indexName, isActive, from, size, search, namesOnly, ct)
+    -> PipelineRuleSearchResult(Rules, Total).
+
+  Algorithm:
+    1. Open a PIT on indexName.
+    2. Loop PIT searches: Size = Math.Min(500, 100000 - scanned); SourceIncludes =
+       ["ruleName","description","createdBy","updatedBy","match.sensors.name",
+        "match.sensors.gridTypes","match.sensorTypes","match.modeSAR","match.resolution",
+        "match.locationWkt","match.maxPhotoAgeDays","runParams"];
+       optional term filter isActive; SearchAfter cursor; TrackTotalHits = (total is null).
+    3. Validate response: PIT id, total, hits, monotonically increasing int64 sort cursor,
+       hit count, scanned <= total; otherwise throw IncompleteSearch().
+    4. For each hit: hit.Source.Id = hit.Id; skip unless Matches(hit.Source, search).
+       Positional pagination: position = matched++; skip position < from; add while
+       selected.Count < size; in namesOnly mode break early when selected.Count == size.
+    5. Break scan when (namesOnly && selected.Count == size) || scanned == total.
+       If page.Hits.Count < request.Size -> IncompleteSearch().
+       If scanned >= MaximumScanned -> throw RuleSearchLimitException(
+         $"Rule search reached its {MaximumScanned:N0}-rule scan limit. Narrow the search or filter by activity.")
+       (The limit is checked when a full scan needs another page.)
+    6. If selected is empty or namesOnly -> return new(selected, matched).
+    7. Hydration: fetch full sources of the selected ids from the SAME PIT snapshot using an
+       _id terms filter; validate returned count/ids; return hydrated docs with matched total.
+    8. finally: close the PIT with a 5 s CTS; log a warning if close fails.
+    ElasticsearchClientException -> RulePersistenceException("Elasticsearch failed to search rules.", ex).
+    IncompleteSearch message: "Elasticsearch returned an incomplete or invalid rule search
+    snapshot. Retry the search."
+
+  Matches(rule, search) — case-insensitive substring (OrdinalIgnoreCase) over:
+    rule.Id, RuleName, Description, CreatedBy, UpdatedBy, Match.LocationWkt,
+    Match.Resolution.Min/Max (invariant culture numbers), Match.MaxPhotoAgeDays (invariant),
+    each sensor Name and each sensor GridType, each SensorTypes value, each ModeSar value,
+    and recursively every JSON value inside every RunParams entry (string, number raw text,
+    true/false, object properties, array items).
+
+4.8 PipelineRuleService changes
+  - GetRulesPageAsync(pipelineId, isActive, from, size, ct, search) -> PipelineRulePage(Rules, Total):
+      * with search: PipelineRuleSearch result (Total = matched);
+      * without search: Index(pipelineId).SearchAsync + HydrateId; Total from
+        Index.CountAsync (IElasticsearchTotalClient); if counting throws RulePersistenceException,
+        log warning and leave Total null.
+    GetRulesAsync delegates to it.
+  - GetRuleNamesAsync: uses the search result's Rules when search is present; else
+    RuleIndex.SearchNamesAsync.
+  - CreateAsync: after assigning Id and starting log scope, require non-blank CreatedBy and
+    non-blank UpdatedBy; both errors joined with " | " (400); set timestamps; validate with
+    checkName=true; save waitForRefresh=true; audit Created with NewState, ChangedBy =
+    rule.UpdatedBy.
+  - UpdateAsync: UpdateValidationErrors(request) checks
+      isActive provided and null -> "isActive cannot be null."
+      updatedBy provided and whitespace -> "updatedBy cannot be empty."
+    (applies to both single PATCH and bulk PATCH); errors joined " | ".
+  - UpdateRuleAsync audit: ChangedBy = rule.UpdatedBy.
+  - DeleteBulkAsync: distinct ids (Ordinal); ValidateBulkIds; ForEachRuleAsync "bulk delete"
+    calling DeleteAsync per rule (missing -> failed); returns 200/207/422.
+  - AddSensor/RemoveSensor (MutateSensorsAsync): after mutating sensors, if
+    request.UpdatedBy is non-blank, set rule.UpdatedBy = request.UpdatedBy.Trim().
+    Removing the last sensor still refuses with: "Removing the rule's last sensor would let it
+    match every sensor; send match.sensors as null in a PATCH to do that on purpose."
+  - Existing behaviors kept: OnlyDeactivates optimization (a rule that fails current contract
+    validation can still be switched off when changedFields == [isActive]); changed-fields diff
+    excludes creationTime/updateTime and match.location; ChangeType Activated/Deactivated/Updated;
+    WKT nesting limit pre-check with GeometryUtilities.ExceedsWktNestingLimit /
+    MaxWktNestingDepth; match.location derived via RuleGeometry.ToGeoJson; duplicate ruleName
+    conflict 409; ES failures wrapped as RulePersistenceException.
+
+4.9 Elasticsearch client changes
+  - ElasticsearchQueries: ElasticsearchSearchRequest gains TrackTotalHits (bool, init);
+    JSON builder writes "track_total_hits": true after from/size when set.
+  - ElasticsearchSearchResponse hits gain Total (ElasticsearchTotalHits) deserialized from
+    "total" — used by the new count capability.
+  - ElasticsearchDocumentClient:
+      new public interface IElasticsearchTotalClient {
+        Task<long?> SearchTotalAsync<TDocument>(ElasticsearchSearchRequest request, CancellationToken ct = default);
+      }
+      ElasticsearchDocumentClient implements it (in addition to existing interfaces):
+      builds a search request with Size=1, TrackTotalHits=true and the same ExcludedIds,
+      TermFilters, TermsFilters, SensorFilters, GeoShapeFilters; low-level SearchAsync;
+      validates response; returns total only when Relation == "eq" and count >= 0, else null;
+      telemetry Start/Complete/Fail around the operation.
+
+====================================================================
+5. FRONTEND SPEC (apps/rules-api/wwwroot/ui)
+====================================================================
+
+5.1 Routing and navigation
+  index.html: sidebar nav adds <a href="/ui/rules" data-route data-page-title="Rules"
+  class="nav-item">≡ Rules <span class="nav-pill">02</span></a> (Auto Run remains 01;
+  Rules Simulate link and /swagger exist as before).
+  main.js: imports { showRules, stopRules } from './pages/rules.js'; registers
+  registerRoute(/^\/ui\/rules$/, () => showRules()); route-change stops auto-run and rules;
+  breadcrumb/title handled generically by the existing router.
+
+5.2 api.js additions
+  Existing request wrapper retained: send(path,{method,body,signal}) with same-origin
+  credentials, cache 'no-store', JSON Accept/Content-Type, ApiError carrying status, body,
+  code, traceId, diagnostic, validationErrors, method/path; errors read capped at 64 KiB
+  (readErrorResponse), non-JSON response body kept up to 8192 chars; network failure ->
+  "Cannot reach Rules API. Check the connection and try again."
+  Added api methods:
+    rules(pipeline, from, size, signal, search='', isActive='')
+      GET /pipelines/{pipeline}/rules?from&size[&search][&isActive]
+      returns { rules: [], total } reading X-Total-Count (valid finite number -> Number, else null)
+    rule(pipeline, id, signal)                GET .../rules/{id}
+    createRule(pipeline, body)                POST .../rules
+    updateRule(pipeline, id, body)            PATCH .../rules/{id}
+    updateRulesBulk(pipeline, ids, body)      PATCH .../rules/bulk?ids=a,b,c
+    addRuleSensors / removeRuleSensors        PATCH .../rules/sensors/add|remove?ids=
+    deleteRule(pipeline, id)                  DELETE .../rules/{id}
+    deleteRulesBulk(pipeline, ids)            DELETE .../rules?ids=
+    ruleUiOptions()                           GET /rules-ui/options
+    ruleSensorCatalog()                       GET /rules-ui/sensor-catalog
+    ruleModelNames()                          GET /rules-ui/model-names
+    refreshRuleCatalogs()                     POST /rules-ui/catalogs/refresh
+    ruleMapDocument(refresh=false)            GET /rules-ui/map-document[?refresh=true]
+                                              (raw fetch, Accept text/html; returns response.text();
+                                              non-OK parses JSON error; network error -> ApiError)
+    (Auto Run methods unchanged: options, sensorNames, pipelines, preview, list, deleteRun,
+     deleteAllRuns, run, items, start, rerun, republish, cancel, publication)
+
+5.3 Rules page (pages/rules.js)
+  Page markup: heading "Rules" + New rule button; notice banner; panel "01 Browse rules" with:
+    - pipeline select (shows `pipelineId · contractId` plus " (disabled)" when not enabled),
+    - Smart search input (maxlength 200, placeholder "Name, ID, sensor, model, tenant…"),
+    - Status select ("", "true" Active only, "false" Inactive only),
+    - hint describing searched fields + shortcuts (/ search, n new rule),
+    - action buttons: Refresh, Batch edit, Batch sensors, Delete selected, Export selected,
+      Import JSON, selection count,
+    - status line, inline error area, rules table, Previous/Next pagination + page label,
+    - dialogs: rule-editor-dialog, rule-view-dialog, batch-dialog, batch-sensors-dialog,
+      import-dialog, rule-preview-dialog (geometry preview), rules-map-dialog (map chooser).
+  State: options, pipelines, pipeline, rules, total, from, size=20, search, status, ruleId,
+    loading, AbortController, 300 ms search debounce timer, loadVersion, sensorNames,
+    sensorTypes, sensorsEnabled, sensorError, modelNames, modelsEnabled, modelError,
+    selected Set, pendingToggles Set, draft, editor, busy, mapTrigger, map versions,
+    viewRule/geometry, previewGeometry, lastUpdatedBy.
+  URL state on /ui/rules: ?pipeline=&search=&status=active|inactive&page=<1-based>&rule=<id>;
+    read on show, written with history.replaceState after loads/dialog open/close.
+  Data loading:
+    - showRules(): first show renders markup, attaches handlers, restores controls, loads
+      options/sensor catalog/model catalog in parallel via Promise.allSettled, then loads
+      pipelines; later shows reattach shortcut listener and reload rules.
+    - loadPipelines: GET /pipelines; empty -> disabled select + "No pipelines configured";
+      default pipeline = first available (or URL pipeline if it exists).
+    - loadRules: aborts previous request; no pipeline -> clear table; else GET rules page;
+      stale responses ignored by loadVersion; if page is empty and from > 0, clamp to the last
+      page from total or previous page and reload; opens linked rule from ?rule= if present.
+    - Reference data failures show a non-blocking notice "Some reference data is unavailable"
+      with details and a Retry catalogs button (POST refresh -> reload catalogs -> toast);
+      fallbacks: registrationQualities ['Accurate','Sensor'], empty lists, free-text inputs;
+      sensor/model catalog disabled -> free-text fallback.
+  Table:
+    columns: select-all checkbox; Rule (name, description sub-line, _id mono sub-line);
+      Status (switch, label Active/Inactive); Match all (switch); Conditions summary
+      (conditionsSummary); Run parameters summary (runParamsSummary); Updated (formatted
+      updateTime + "by updatedBy"); Actions (View, Edit, Duplicate, Delete).
+    Selection: Set of ids persists across pages; count shows "N selected (M on this page)";
+      batch/edit/delete/export disabled unless selection non-empty and not busy.
+    Pagination: total from X-Total-Count; next enabled while hasNextPage
+      (total? from+rules < total : rules.length == size); label "Showing a–b of N" when known,
+      otherwise "Showing a–b"; prev disabled at from 0.
+    Empty states: no pipeline; loading; no rules (+ Clear search and status or Go to first page).
+  Inline toggles:
+    - Active: PATCH {isActive}; pending key `${id}:active`; disabled while pending; updates
+      row + toast "Rule activated/deactivated."; failure reverts and shows inline error.
+    - Match all: turning ON sends {matchAll:true, match:null} (confirm if rule has conditions:
+      "Turn on \"Match all images\" for rule \"...\"? This clears its existing match conditions.");
+      turning OFF sends {matchAll:false} but is refused client-side when the rule has no
+      conditions (inline error "Match all cannot be turned off without match conditions. Use
+      Edit to add match conditions first.").
+    - hasMatchConditions checks sensors, sensorTypes, modeSAR, locationWkt, resolution min/max,
+      maxPhotoAgeDays.
+  Editor dialog (create/edit/duplicate):
+    - Fields: Rule name (required), Description, Created by (required on create; disabled on
+      edit), Updated by (required), Active switch, Match all switch (disables match fieldset),
+      Match conditions fieldset:
+        sensors list (inherited from existing/options; each row: sensor name select from
+          sensor catalog or free text; Registration quality multi-checkboxes; Grid types
+          multi-checkboxes; Remove sensor; Add sensor);
+        Sensor types multi-checkboxes (from catalog; hint when empty);
+        SAR modes multi-checkboxes (modeSar);
+        Minimum resolution, Maximum resolution (positive numbers), Max photo age (days)
+          (positive integer);
+        Location · WKT textarea with Copy WKT, Preview on map, Open map buttons (map buttons
+          disabled without mapUrl); hint about map availability and that the image must
+          intersect the area.
+      Run parameters fieldset per contract:
+        ContractA: Tenant ID (select from tenants; required), Algorithms multi-checkboxes
+          [AlgorithmA, AlgorithmB] (at least one), Tiling configurations list (Tile width,
+          Tile height, Overlap width, Overlap height; Add/Remove tiling; at least one;
+          default 1024x1024/0/0).
+        ContractC / ContractB: Customer (required), Model name (select from model catalog
+          when loaded, else free text with modelError hint), Hebrew rule name, Algorithm name
+          (select from algorithmNames; required), Priority (int), Username,
+          Run every other image switch, Should check in VIP switch.
+        ContractD: Model name (required), Fields to filter (JSON array of objects textarea).
+        anything else: Run parameters (JSON object textarea).
+        Add run entry / Remove run (keep at least one; error "Keep at least one run entry.").
+      Footer: save state text, Cancel, Save rule. Error area #editor-error.
+    - Enter in a single-line input (not checkbox/radio) saves; Shift+Enter does not.
+    - Dirty tracking: closing/cancel with unsaved changes asks "Discard unsaved changes to this
+      rule?"; blocked while saving (busy).
+    - Add/remove sensor, add/remove tiling, add/remove run re-sync the DOM draft and rerender.
+    - Title: "New rule", "Edit rule", or "Duplicate rule" (clone appends " (copy)").
+    - Save: build payload, POST or PATCH, close dialog, toast "Rule created/updated.", reload
+      rules; remembers lastUpdatedBy for subsequent forms. On error show #editor-error and
+      re-enable controls.
+    - Client-side payload rules (rules-form.js buildRulePayload):
+        ruleName trimmed required;
+        create: createdBy and updatedBy trimmed required; update: updatedBy required;
+        description: include if non-blank; on update send null when blank;
+        matchAll true: create omits match, update sends match: null;
+        else match needs at least one condition ("Add at least one match condition or turn on
+          Match all."); resolution values positive, max >= min; maxPhotoAgeDays positive integer;
+        update sends explicit null for cleared match fields (sensors/sensorTypes/modeSAR/
+          resolution/locationWkt/maxPhotoAgeDays), create omits empty ones;
+        runParams validated per contract (ContractA tenant + >=1 algorithm + >=1 tiling;
+          ContractC/ContractB customer + algorithmName; ContractD modelName + JSON array of
+          objects; generic valid JSON object); at least one run entry.
+  Geometry map integration:
+    - loadGeometryMap({frameId,statusId,retryId,versionKey,geometry,refresh}): GET map document
+      (refresh -> ?refresh=true), set iframe.srcdoc = html; on load require
+      contentDocument.URL === 'about:srcdoc' and typeof contentWindow.addLayer === 'function',
+      then call addLayer([geometry]) with the WKT string; status messages ("Loading map…",
+      "Rule geometry shown on the map.", "No geometry to display.", "The map could not display
+      the rule geometry.", "The rule geometry could not be displayed on the map."); retry button
+      shown on failure; stale loads ignored via version counters.
+    - Open map dialog: iframe.src = mapUrl directly plus "Open map in new tab" link; subtitle
+      instructs to find area, copy WKT, paste into Location · WKT; clears src on close and
+      restores focus to the trigger.
+    - Preview on map (from editor, requires WKT currently in textarea) opens rule-preview-dialog
+      and renders the WKT on the srcdoc map; error if WKT empty; closing clears srcdoc.
+  View dialog:
+    - Header: rule name, conditions summary · run parameters summary, Close.
+    - Body: metadata line (Rule ID mono, pipeline, contract, Active/Inactive, Match all),
+      actors line (created time/by, updated time/by), full rule JSON in <pre class="mono rule-json">
+      (pretty 2-space), and (when mapUrl configured) a "Geometry map" panel with
+      srcdoc iframe showing match.locationWkt and "Open map in new tab" link.
+    - Footer: Updated time; Copy JSON, Download JSON, Copy WKT (only when geometry exists),
+      Duplicate, Edit rule.
+    - Opening sets state.ruleId and writes URL (?rule=); closing clears ruleId and URL param;
+      after reload, a rule id in the URL loads and opens the dialog (fetching the rule by id if
+      it is not on the current page).
+  Batch edit dialog (selected ids, one contract):
+    - updatedBy required; Match all "Turn off Match all" option; Active Activate/Deactivate;
+      Max photo age (days) (blank = no change; positive integer); Model name select (contracts
+      ContractC/ContractB/ContractD; "(clear model name)" -> __none__); Algorithm name select
+      (ContractC/ContractB). Hints explain run-parameter changes are merged into every run
+      entry.
+    - Must choose at least one field.
+    - Bulk fields (isActive, match.maxPhotoAgeDays, matchAll:false) go through PATCH bulk;
+      model/algorithm fields are applied per rule: GET rule, map each runParams entry to set
+      modelName (null for __none__) and/or algorithmName, PATCH { runParams, updatedBy }.
+    - Progress text, per-rule failure collection, result notice listing failures, toast,
+      reload rules; remembers lastUpdatedBy; single bulk failure response 422 with failedIds is
+      parsed as a partial outcome.
+  Batch sensors dialog:
+    - Action add|remove; Sensor name (select from catalog or free text) required; Registration
+      qualities checkboxes; Grid types checkboxes; at least one quality or grid type required;
+      updatedBy required. Calls PATCH sensors/add or sensors/remove with
+      { sensorName, registrationQualities, gridTypes, updatedBy }; result/failures as above.
+  Export selected: fetch each selected rule (Promise.all), download pretty JSON array to
+    `<pipeline>-rules-export.json`.
+  Import JSON dialog:
+    - JSON file picker (loads text into textarea) or pasted JSON; Created by field (used as
+      fallback actor).
+    - Input may be a single rule object or an array; each must be an object; empty array is an
+      error; invalid JSON -> "The pasted text is not valid JSON."
+    - Each rule converted to a create payload: ruleName required and trimmed; isActive defaults
+      true; matchAll Boolean; description trimmed if present; createdBy/updatedBy trimmed or
+      fallback to Created by (required otherwise); when not matchAll, match is filtered to valid
+      sensors (name trimmed, qualities/gridTypes arrays), sensorTypes, modeSAR, resolution
+      min/max, locationWkt trimmed, maxPhotoAgeDays; runParams must be an array of objects.
+      Existing IDs/timestamps are ignored — every imported rule is created as new.
+    - Rules created sequentially; progress text; collects per-rule failures; result notice;
+      toast; reload rules; remembers actor.
+  Keyboard shortcuts: '/' focuses and selects search, 'n'/'N' opens New rule; ignored when a
+    dialog is open, when modifiers are held, or when focus is in input/textarea/select/contenteditable.
+  Lifecycle: stopRules() aborts in-flight load, bumps versions, clears timers/selection/
+    pending toggles/state, removes keydown listener, closes all dialogs.
+
+5.4 rules-form.js
+  Exports: CONTRACT_A_ALGORITHMS = ['AlgorithmA','AlgorithmB'] (constant/value names redacted;
+    it lists the two algorithms supported by ContractA);
+    CONTRACTS_WITH_MODEL = Set(['ContractC','ContractB','ContractD']);
+    CONTRACTS_WITH_ALGORITHM = Set(['ContractC','ContractB']);
+    renderEditorHtml(draft, contract, state), syncDraftFromDom(draft),
+    buildRulePayload(draft, contract, update), newTilingConfig(), newSensorDraft(),
+    newDraftRunEntry(contract, options), newRuleDraft(contract, options),
+    ruleToDraft(rule, contract, options), cloneRuleDraft(...),
+    conditionsSummary(rule), runParamsSummary(rule).
+  All values HTML-escaped. Options lists are merged with the currently selected value so an
+    out-of-catalog existing value stays selectable.
+  conditionsSummary: matchAll -> "Matches all images"; else parts:
+    sensors "name · qualities/... · gridTypes/..." per sensor,
+    "Types: a, b", "SAR: a, b", "Resolution min–max" (missing bound shown as *),
+    "Max age Nd", "Geometry <wkt first 45 chars>…" truncated at 48; fallback "No conditions";
+    joined with "; ".
+  runParamsSummary: per entry prefer "modelName · algorithmName", else
+    "Tenant <tenantId> · alg1/alg2", else "Customer <customer> · algorithmName", else "Run N";
+    joined with " | "; fallback "—".
+
+5.5 CSS (workspace.css)
+  Adds: .switch switch component (38x22 track, checked accent, focus-visible outline);
+  .rules-actions, .rules-table, .rule-row-actions, .rule-fieldset (disabled opacity),
+  .editor-section-heading, .run-entry, .sensor-row, .tiling-row, .editor-actions,
+  .rule-json (max-height 340px scroll, white-space: pre, overflow-wrap: normal, mono,
+  background #10161d — changed from wrapping so JSON is not broken mid-token);
+  #editor-content pill-style sensor-type-options, sensor/tiling rows inset panels;
+  .rule-view-dialog width min(1420px, 100vw-40px), .rule-view-layout two columns
+  (document + map; .no-map single column), .rule-view-map iframe height min(65dvh,620px);
+  .notice-actions, kbd style, checkbox accent styling, #import-json-text styling,
+  dialog panel spacing, .field-row.four, responsive breakpoints at 1000/900/600px.
+
+====================================================================
+6. PIPELINE CATALOG / DEPLOYMENT CHANGES
+====================================================================
+
+libs/pipeline-catalog/configuration/pipelinecatalog.json:
+  - ContractB moved after ContractD and ENABLED:
+      Enabled: true, ContractId: "ContractB", RulesIndex: "<contract-b>-rules-integ",
+      ExtraData: { Origin: "<algo-service>", QueueType: "<algo-service>",
+                   SaveDetections: true, XUserName: "<service-user>" },
+      Transport: { Kind: "http", Http: { Endpoint:
+          "http://<algo-service>/<upsert-path>/",
+          Method: "PUT", TimeoutSeconds: 30, Headers: { XUserName: "<service-user>" },
+          DeliveredStatusCodes: [409] } }
+    (Previously ContractB was disabled with placeholder ExtraData/endpoint and index
+    <contract-b>-integ-pipeline-index.)
+libs/pipeline-catalog/README.md: ContractB description updated to say it uses the HTTP
+  transport like ContractC, reads its own rules index <contract-b>-rules-integ, has its own
+  endpoint/ExtraData, and is enabled in the sample catalog (gateway will not start while an
+  enabled pipeline's rules index is missing).
+ci-tools/helm/pipeline-catalog/intg.json:
+  ContractA RulesIndex: "<contract-a>-rules-integ" -> "<contract-a>-rules-prod";
+  adds ContractB entry as above (same values as pipelinecatalog.json; DeliveredStatusCodes
+  expressed as {"0": 409}).
+charts/shared-config/values/intg.yaml: regenerated from the catalog input with
+  `node ci-tools/helm/gen-values.mjs`; drift verified with
+  `node ci-tools/helm/check-drift.mjs`.
+
+====================================================================
+7. TESTS (all under tests/rules-api-tests unless noted)
+====================================================================
+
+New:
+  RulesUiApiTests:
+    - OptionsExposeConfiguredClosedListsMapAndCatalogSettings
+    - ConfigurationOverridesTheMapAndModelCatalogSettings
+    - DisabledSensorCatalogReturnsEmptyListsWithoutCallingTheUpstreamApi
+    - DisabledMapDocumentReturnsNotFound
+    - UnavailableCatalogsReturn503WithStableErrorCodes
+    - MapDocumentIsServedAsHtml
+    (uses fake IRuleSensorCatalog / IModelNameCatalog / IRuleMapDocumentProvider via
+     RulesApiFactory)
+  RuleCatalogsTests:
+    - SensorCatalogParsesSensorsAndTypesDeduplicatesAndCaches
+    - DisabledSensorCatalogReturnsNullWithoutARequest
+    - SensorCatalogMalformedResponseFailsAndRecoversAfterTheInterval
+    - SensorCatalogRefreshReplacesSnapshotAndRetainsItOnFailure
+    - ModelNameCatalogParsesStringsAndObjectsSortedDedupedAndCached
+    - DisabledModelCatalogReturnsNullWithoutARequest
+    - ModelNameCatalogFailureIsSanitizedAndRecoversAfterTheInterval
+    - MalformedModelNameResponseFailsWithoutAPartialCatalog (Theory: null, {}, blank name,
+      padded name, invalid JSON)
+  RuleMapDocumentTests:
+    - DisabledMapReturnsNullWithoutARequest
+    - MapDocumentInjectsBaseUrlForRelativeAssets
+    - MapDocumentWithoutHeadStillGetsBaseUrl
+    - MapDocumentFailureIsSanitized
+
+Modified expectations:
+  PipelineRuleSearchApiTests: SourceIncludes list now includes createdBy, updatedBy,
+    match.resolution, match.locationWkt, match.maxPhotoAgeDays (plus prior fields).
+  PipelineRuleAuditTests: Created/Updated audit records changedBy = "test-user"; deleted record
+    null.
+  PipelineRuleWriteApiTests: coverage for required actors / updatedBy validation and bulk delete.
+  UnifiedGatewayHostTests: GatewayCatalogIncludesEnabledContractBWithItsOwnRulesIndex
+    (ContractB enabled, rules index <contract-b>-rules-integ, endpoint, ExtraData).
+  RulesApiFactory, AutoRunApiTests, LocationWktNestingTests, PipelinesApiTests: adjusted for
+    new options/providers and behavior.
+
+====================================================================
+8. ACCEPTANCE CRITERIA / INVARIANTS
+====================================================================
+
+1. GET /rules-ui/options returns the configured lists (defaults when omitted), the map URL,
+   registration qualities as enum names, and model catalog enabled/refresh settings.
+2. The sensor catalog returns 200 with enabled=false and empty lists when not configured, and
+   503 with code "sensor_catalog_unavailable" when the upstream fails with no cached snapshot.
+   Same for model names ("model_catalog_unavailable").
+3. Catalogs fetch lazily, cache for their TTL, retry failures after 60 s (map: 30 s), are
+   single-flight under concurrency, keep serving a stale snapshot on refresh failure, and
+   reject malformed payloads without partial results.
+4. GET /rules-ui/map-document returns 404 when unconfigured, 503 "map_unavailable" on failure
+   with no cache, and otherwise serves processed HTML with an injected <base href> and inlined
+   Font Awesome (same-origin only, size limits enforced).
+5. POST /rules-ui/catalogs/refresh invalidates all three catalogs and returns { refreshed: true }.
+6. Listing rules returns X-Total-Count when known; search scans the whole pipeline index via
+   PIT, matches case-insensitively across all listed fields (including nested runParams),
+   paginates positionally, hydrates from the same snapshot, counts all matches, and fails 422
+   with the scan-limit message at 100,000 scanned rules.
+7. Bulk PATCH/DELETE and sensor add/remove report successIds/failedIds with 200, 207, or 422;
+   updating a ruleName on multiple rules is 409; removing a rule's last sensor is refused.
+8. Create requires createdBy and updatedBy; update rejects null isActive and blank updatedBy;
+   audit records record changedBy from updatedBy (Created/Updated).
+9. The /ui/rules page supports pipeline selection, smart search, status filter, pagination,
+   URL state, selection across pages, create/edit/duplicate/view/delete, inline active and
+   match-all toggles with confirmation/guards, per-contract run-parameter editors, geometry map
+   preview/view/open, batch edit, batch sensors, export/import, and catalog retry notices.
+10. ContractB is enabled in the shared catalog with rules index <contract-b>-rules-integ and
+    its internal algo-service HTTP transport; intg ContractA uses <contract-a>-rules-prod;
+    committed charts match generated values (check-drift passes).
+11. No existing rule validation or audit behavior is weakened; the gateway and rules-api share
+    PipelineRuleValidator and gateway catalog tests cover ContractB.
+
+====================================================================
+9. KEY FILES TO READ FIRST WHEN WORKING ON THIS FEATURE
+====================================================================
+  apps/rules-api/Controllers/RulesUiController.cs
+  apps/rules-api/Controllers/PipelineRulesController.cs
+  apps/rules-api/Configuration/RulesUiOptions.cs
+  apps/rules-api/Catalogs/*
+  apps/rules-api/Services/PipelineRuleSearch.cs
+  apps/rules-api/Services/PipelineRuleService.cs
+  apps/rules-api/wwwroot/ui/pages/rules.js
+  apps/rules-api/wwwroot/ui/pages/rules-form.js
+  apps/rules-api/wwwroot/ui/api.js
+  apps/rules-api/appsettings.json
+  libs/common-dtos/Rules/**
+  libs/elasticsearch-client/ElasticsearchDocumentClient.cs
+  libs/elasticsearch-client/ElasticsearchQueries.cs
+  libs/pipeline-catalog/configuration/pipelinecatalog.json
+  tests/rules-api-tests/RulesUiApiTests.cs, RuleCatalogsTests.cs, RuleMapDocumentTests.cs
